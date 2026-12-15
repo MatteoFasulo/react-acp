@@ -10,9 +10,12 @@ import {
   type AcpRuntimeExtras,
   type AcpSessionState,
   type AcpThreadState,
+  type AcpV2PendingInteraction,
+  type AcpV2SessionState,
 } from "./core";
 
 const EMPTY_STATE = createAcpThreadState();
+const EMPTY_V2_INTERACTIONS: readonly AcpV2PendingInteraction[] = [];
 
 /** Returns the ACP-specific commands and state attached to the current runtime. */
 export const useAcpRuntimeExtras = (): AcpRuntimeExtras => acpExtras.use();
@@ -34,6 +37,17 @@ export const useAcpConnection = (): AcpConnectionHookState => {
 /** Returns the active ACP session, or `undefined` before one is selected. */
 export const useAcpSession = (): AcpSessionState | undefined =>
   acpExtras.use((extras) => extras.session, undefined);
+
+/** Returns the active native ACP v2 session snapshot. */
+export const useAcpV2Session = (): AcpV2SessionState | undefined =>
+  acpExtras.use((extras) => extras.v2Session, undefined);
+
+/** Returns pending native ACP v2 permissions and elicitations for the active session. */
+export const useAcpV2Interactions = (): readonly AcpV2PendingInteraction[] =>
+  acpExtras.use(
+    (extras) => extras.v2Session?.pendingInteractions ?? EMPTY_V2_INTERACTIONS,
+    EMPTY_V2_INTERACTIONS,
+  );
 
 /** Returns the complete ACP thread state. */
 export function useAcpThreadState(): AcpThreadState;

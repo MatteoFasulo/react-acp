@@ -75,6 +75,10 @@ export type AcpWorkspace = {
   cwd: string;
   /** MCP servers made available to the session. Defaults to an empty list. */
   mcpServers?: readonly McpServer[];
+  /** ACP v2 MCP servers; v1 `mcpServers` are converted only for shared HTTP/stdio transports. */
+  v2McpServers?: readonly AcpV2.McpServer[];
+  /** ACP v2 system prompt, sent only when the Agent advertises `session.systemPrompt`. */
+  v2SystemPrompt?: AcpV2.SystemPrompt;
   /** Extra absolute workspace paths, sent only when the agent advertises support. */
   additionalDirectories?: readonly string[];
 };
@@ -363,6 +367,12 @@ export type AcpV2MessageRecord = {
   role: "user" | "assistant" | "thought";
   content: readonly AcpV2.ContentBlock[];
   metadata: Readonly<Record<string, unknown>>;
+  /** Native assistant-ui tool calls associated with this message in arrival order. */
+  toolCallIds: readonly string[];
+  /** Ordered projection items retain the interleaving of chunks and tool calls. */
+  items: readonly ({ type: "content"; index: number } | { type: "tool"; id: string })[];
+  /** Completion derived from v2 foreground state snapshots. */
+  status?: "running" | "complete" | "cancelled" | "error" | "other";
   rawNotifications: readonly AcpV2.UpdateSessionNotification[];
 };
 
@@ -381,18 +391,29 @@ export type AcpV2SessionState = {
   sessionId: string;
   info?: AcpV2SessionInfo;
   foreground: AcpV2.StateUpdate;
+  /** True after a `state_update` received after the most recent `replay_complete`. */
+  stateSynchronizedAfterReplay: boolean;
   background: readonly AcpV2.BackgroundWork[] | null;
   messages: readonly AcpV2MessageRecord[];
   tools: Readonly<Record<string, AcpV2ToolCallRecord>>;
   plans: Readonly<Record<string, AcpV2.PlanUpdateContent>>;
   terminals: Readonly<Record<string, AcpV2.TerminalUpdate>>;
   terminalOutputChunks: Readonly<Record<string, readonly string[]>>;
-  timeline: readonly ({ type: "message"; id: string } | { type: "tool"; id: string })[];
+  timeline: readonly (
+    | { type: "message"; id: string }
+    | { type: "tool"; id: string }
+    | { type: "session-message"; id: string }
+  )[];
+  foregroundMessageIds: readonly string[];
+  /** Most recently completed foreground message IDs for repeated idle snapshots. */
+  completedMessageIds: readonly string[];
   configOptions: readonly AcpV2.SessionConfigOption[];
   availableCommands: readonly AcpV2.AvailableCommand[];
   usage?: AcpV2.UsageUpdate;
   subagents: Readonly<Record<string, AcpV2.SubagentUpdate>>;
   sessionMessages: Readonly<Record<string, AcpV2.SessionMessage>>;
+  notices: readonly AcpV2.Notice[];
+  compactions: Readonly<Record<string, AcpV2.CompactionUpdate>>;
   rawNotifications: readonly AcpV2.UpdateSessionNotification[];
   unhandledNotifications: readonly AcpV2.UpdateSessionNotification[];
   replayComplete: boolean;
@@ -400,11 +421,25 @@ export type AcpV2SessionState = {
 };
 
 /** Native permission or elicitation requests awaiting a host response. */
-export type AcpV2PendingInteraction = {
-  requestId: string | number | null;
-  sessionId?: string;
-  kind: "permission" | "elicitation";
-  request: AcpV2.RequestPermissionRequest | AcpV2.CreateElicitationRequest;
+export type AcpV2PendingInteraction =
+  | {
+      requestId: string | number | null;
+      sessionId: string;
+      kind: "permission";
+      request: AcpV2.RequestPermissionRequest;
+    }
+  | {
+      requestId: string | number | null;
+      sessionId?: string;
+      kind: "elicitation";
+      request: AcpV2.CreateElicitationRequest;
+    };
+
+/** Connection-scoped request history, retained so hosts can reconcile after reconnect. */
+export type AcpV2InteractionRecord = {
+  interaction: AcpV2PendingInteraction;
+  status: "pending" | "resolved" | "cancelled" | "interrupted";
+  response?: AcpV2.RequestPermissionResponse | AcpV2.CreateElicitationResponse;
 };
 
 /** Complete connection and session repository managed by one ACP controller. */
@@ -436,6 +471,7 @@ export type AcpThreadState = {
     sessionStates: Readonly<Record<string, AcpV2SessionState>>;
     rawNotifications: readonly AcpV2.UpdateSessionNotification[];
     pendingInteractions: readonly AcpV2PendingInteraction[];
+    interactionHistory: readonly AcpV2InteractionRecord[];
   };
 };
 
@@ -515,6 +551,8 @@ export type AcpRuntimeExtras = {
   v2Session: AcpV2SessionState | undefined;
   /** Reopens the ACP transport and repeats initialization. */
   reconnect(): Promise<void>;
+  /** Detaches this frontend connection without cancelling backend-owned ACP work. */
+  disconnect(): void;
   /** Reloads the complete paginated ACP session list. */
   refreshSessions(): Promise<void>;
   /** Authenticates using one advertised method ID. */
@@ -535,6 +573,8 @@ export type AcpRuntimeExtras = {
   resumeSession(sessionId: string): Promise<void>;
   /** Closes a session when supported by the agent. */
   closeSession(sessionId: string): Promise<void>;
+  /** Cancels foreground work; v2 child sessions require advertised cancel support. */
+  cancelSession(sessionId: string): Promise<void>;
   /** Changes the active session mode. */
   setMode(modeId: string): Promise<void>;
   /** Changes an advertised configuration option on the active session. */
@@ -545,6 +585,12 @@ export type AcpRuntimeExtras = {
   replyToV2Permission(requestId: string | number, optionId?: string): void;
   /** Resolves a native v2 elicitation request from the host UI. */
   replyToV2Elicitation(requestId: string | number, response: AcpV2.CreateElicitationResponse): void;
+  /** Sends a typed ACP v2 prompt; callers can reuse the same key for an uncertain retry. */
+  promptV2(
+    sessionId: string,
+    prompt: readonly AcpV2.ContentBlock[],
+    idempotencyKey?: string,
+  ): Promise<AcpV2.PromptResponse>;
   /** Requests cancellation of a v2 tool call when the Agent advertised support. */
   cancelV2ToolCall(sessionId: string, toolCallId: string): Promise<void>;
   /** Requests cancellation of a v2 terminal when the Agent advertised support. */

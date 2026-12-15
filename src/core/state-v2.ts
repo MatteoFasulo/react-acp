@@ -18,7 +18,8 @@ const mergeMetadata = (
 /** Creates an empty protocol-native state snapshot for an ACP v2 session. */
 export const createAcpV2SessionState = (sessionId: string): AcpV2SessionState => ({
   sessionId,
-  foreground: { state: "unknown" },
+  foreground: { state: "idle" },
+  stateSynchronizedAfterReplay: false,
   background: null,
   messages: [],
   tools: {},
@@ -26,10 +27,14 @@ export const createAcpV2SessionState = (sessionId: string): AcpV2SessionState =>
   terminals: {},
   terminalOutputChunks: {},
   timeline: [],
+  foregroundMessageIds: [],
+  completedMessageIds: [],
   configOptions: [],
   availableCommands: [],
   subagents: {},
   sessionMessages: {},
+  notices: [],
+  compactions: {},
   rawNotifications: [],
   unhandledNotifications: [],
   replayComplete: false,
@@ -51,30 +56,98 @@ const upsertMessage = (
     role,
     content: [],
     metadata: {},
+    toolCallIds: [],
+    items: [],
     rawNotifications: [],
   };
+  const incomingContent = content ?? [];
   const nextContent =
     operation === "append"
-      ? [...current.content, ...(content ?? [])]
+      ? [...current.content, ...incomingContent]
       : content === undefined
         ? current.content
         : content === null
           ? []
           : [...content];
+  let items = current.items;
+  if (operation === "append" && incomingContent.length) {
+    items = [
+      ...current.items,
+      ...incomingContent.map((_, index) => ({
+        type: "content" as const,
+        index: current.content.length + index,
+      })),
+    ];
+  } else if (operation === "replace" && content !== undefined) {
+    const firstContentIndex = current.items.findIndex((item) => item.type === "content");
+    const toolItems = current.items.filter((item) => item.type === "tool");
+    const insertionIndex =
+      firstContentIndex < 0
+        ? toolItems.length
+        : current.items.slice(0, firstContentIndex).filter((item) => item.type === "tool").length;
+    items = [
+      ...toolItems.slice(0, insertionIndex),
+      ...nextContent.map((_, index) => ({ type: "content" as const, index })),
+      ...toolItems.slice(insertionIndex),
+    ];
+  }
   const nextMessage: AcpV2MessageRecord = {
     ...current,
     role,
     content: nextContent,
     metadata: mergeMetadata(current.metadata, metadataPatch),
+    items,
+    status: role === "assistant" || role === "thought" ? "running" : current.status,
     rawNotifications: [...current.rawNotifications, notification],
   };
   const wasPresent = existing !== undefined;
-  return {
+  const next = {
     ...state,
     messages: wasPresent
       ? state.messages.map((message) => (message.messageId === messageId ? nextMessage : message))
       : [...state.messages, nextMessage],
-    timeline: wasPresent ? state.timeline : [...state.timeline, { type: "message", id: messageId }],
+    timeline: wasPresent
+      ? state.timeline
+      : [...state.timeline, { type: "message" as const, id: messageId }],
+  };
+  if (role === "assistant" || role === "thought") {
+    next.foregroundMessageIds = state.foregroundMessageIds.includes(messageId)
+      ? state.foregroundMessageIds
+      : [...state.foregroundMessageIds, messageId];
+  }
+  return next;
+};
+
+const patchNullableFields = <T extends Record<string, unknown>, K extends keyof T>(
+  target: T,
+  patch: Partial<T>,
+  nullableFields: readonly K[],
+): T => {
+  const next = { ...target, ...patch };
+  for (const key of nullableFields) {
+    if (patch[key] === null) Reflect.deleteProperty(next, key);
+  }
+  return next;
+};
+
+const associateToolWithLatestAssistant = (
+  state: AcpV2SessionState,
+  toolCallId: string,
+): AcpV2SessionState => {
+  const owner = [...state.messages].reverse().find((message) => message.role === "assistant");
+  if (!owner || owner.toolCallIds.includes(toolCallId)) return state;
+  return {
+    ...state,
+    messages: state.messages.map((message) =>
+      message.messageId === owner.messageId
+        ? {
+            ...message,
+            toolCallIds: [...message.toolCallIds, toolCallId],
+            items: [...message.items, { type: "tool" as const, id: toolCallId }],
+          }
+        : message,
+    ),
+    timeline: state.timeline.filter((item) => !(item.type === "tool" && item.id === toolCallId)),
   };
 };
 
@@ -84,23 +157,65 @@ const patchTool = (
   notification: AcpV2.UpdateSessionNotification,
 ): AcpV2SessionState => {
   const previous = state.tools[incoming.toolCallId];
-  const merged = { ...(previous?.value ?? {}), ...incoming };
-  const value = {
-    ...merged,
-    _meta: mergeMetadata(previous?.value._meta ?? {}, incoming._meta),
-  } as AcpV2.ToolCallUpdate;
+  const initial = previous?.value ?? {
+    toolCallId: incoming.toolCallId,
+    kind: "other",
+    status: "pending",
+    content: [],
+    locations: [],
+  };
+  const merged = patchNullableFields(
+    initial as Record<string, unknown>,
+    incoming as Partial<Record<string, unknown>>,
+    ["name", "title", "capabilities"],
+  );
+  if (incoming.status === null) merged.status = "pending";
+  if (incoming.kind === null) merged.kind = "other";
+  if (incoming.content === null) merged.content = [];
+  if (incoming.locations === null) merged.locations = [];
+  merged._meta = mergeMetadata(previous?.value._meta ?? {}, incoming._meta);
+  const value = merged as unknown as AcpV2.ToolCallUpdate;
   const tool = {
     toolCallId: incoming.toolCallId,
     value,
     rawNotifications: [...(previous?.rawNotifications ?? []), notification],
   };
-  return {
+  const next = {
     ...state,
     tools: { ...state.tools, [incoming.toolCallId]: tool },
     timeline: previous
       ? state.timeline
-      : [...state.timeline, { type: "tool", id: incoming.toolCallId }],
+      : [...state.timeline, { type: "tool" as const, id: incoming.toolCallId }],
   };
+  return associateToolWithLatestAssistant(next, incoming.toolCallId);
+};
+
+const appendToolContent = (
+  state: AcpV2SessionState,
+  toolCallId: string,
+  content: AcpV2.ToolCallContent,
+  notification: AcpV2.UpdateSessionNotification,
+): AcpV2SessionState => {
+  const previous = state.tools[toolCallId];
+  const value: AcpV2.ToolCallUpdate = {
+    ...(previous?.value ?? { toolCallId, kind: "other", status: "pending" }),
+    content: [...(previous?.value.content ?? []), content],
+  };
+  const next = {
+    ...state,
+    tools: {
+      ...state.tools,
+      [toolCallId]: {
+        toolCallId,
+        value,
+        rawNotifications: [...(previous?.rawNotifications ?? []), notification],
+      },
+    },
+    timeline: previous
+      ? state.timeline
+      : [...state.timeline, { type: "tool" as const, id: toolCallId }],
+  };
+  return associateToolWithLatestAssistant(next, toolCallId);
 };
 
 /** Applies one native ACP v2 notification with its patch/upsert semantics. */
@@ -153,12 +268,45 @@ export const reduceAcpV2SessionState = (
       break;
     case "state_update":
       const snapshot = update as AcpV2.StateUpdate & { sessionUpdate: "state_update" };
+      const foreground = { ...snapshot };
+      Reflect.deleteProperty(foreground, "sessionUpdate");
       const background = snapshot.background;
+      const previousWasIdle = state.foreground.state === "idle";
+      const completionIds =
+        state.foregroundMessageIds.length > 0
+          ? state.foregroundMessageIds
+          : state.completedMessageIds;
       state = {
         ...state,
-        foreground: snapshot,
+        foreground,
+        stateSynchronizedAfterReplay: state.replayComplete,
+        ...((snapshot.state === "running" || snapshot.state === "requires_action") &&
+        previousWasIdle
+          ? { completedMessageIds: [] }
+          : {}),
         ...(snapshot.state === "running" || snapshot.state === "idle"
           ? { background: Array.isArray(background) ? background : null }
+          : {}),
+        ...(snapshot.state === "idle"
+          ? {
+              messages: state.messages.map((message) =>
+                completionIds.includes(message.messageId)
+                  ? {
+                      ...message,
+                      status:
+                        snapshot.stopReason === "end_turn"
+                          ? ("complete" as const)
+                          : snapshot.stopReason === "cancelled"
+                            ? ("cancelled" as const)
+                            : snapshot.stopReason === "error"
+                              ? ("error" as const)
+                              : ("other" as const),
+                    }
+                  : message,
+              ),
+              foregroundMessageIds: [],
+              completedMessageIds: completionIds,
+            }
           : {}),
       };
       break;
@@ -167,31 +315,7 @@ export const reduceAcpV2SessionState = (
       break;
     case "tool_call_content_chunk": {
       const chunk = update as AcpV2.ToolCallContentChunk;
-      const previous = state.tools[chunk.toolCallId];
-      const toolUpdate = {
-        toolCallId: chunk.toolCallId,
-        content: [chunk.content],
-      } as AcpV2.ToolCallUpdate;
-      const merged = previous
-        ? {
-            ...previous.value,
-            content: [...(previous.value.content ?? []), chunk.content],
-          }
-        : toolUpdate;
-      state = {
-        ...state,
-        tools: {
-          ...state.tools,
-          [chunk.toolCallId]: {
-            toolCallId: chunk.toolCallId,
-            value: merged,
-            rawNotifications: [...(previous?.rawNotifications ?? []), notification],
-          },
-        },
-        timeline: previous
-          ? state.timeline
-          : [...state.timeline, { type: "tool", id: chunk.toolCallId }],
-      };
+      state = appendToolContent(state, chunk.toolCallId, chunk.content, notification);
       break;
     }
     case "plan_update":
@@ -207,7 +331,33 @@ export const reduceAcpV2SessionState = (
     }
     case "terminal_update":
       const terminal = update as AcpV2.TerminalUpdate & { sessionUpdate: "terminal_update" };
-      state = { ...state, terminals: { ...state.terminals, [terminal.terminalId]: terminal } };
+      {
+        const previous = state.terminals[terminal.terminalId];
+        const terminalPatch = { ...terminal };
+        Reflect.deleteProperty(terminalPatch, "sessionUpdate");
+        const value = patchNullableFields(
+          (previous ?? { terminalId: terminal.terminalId }) as Record<string, unknown>,
+          terminalPatch as Partial<Record<string, unknown>>,
+          ["command", "cwd", "exitStatus", "size", "capabilities"],
+        ) as unknown as AcpV2.TerminalUpdate;
+        value._meta = mergeMetadata(previous?._meta ?? {}, terminal._meta);
+        if (terminal.output !== undefined) {
+          if (terminal.output === null) Reflect.deleteProperty(value, "output");
+          else value.output = terminal.output;
+        }
+        state = {
+          ...state,
+          terminals: { ...state.terminals, [terminal.terminalId]: value },
+          ...(terminal.output !== undefined
+            ? {
+                terminalOutputChunks: {
+                  ...state.terminalOutputChunks,
+                  [terminal.terminalId]: [],
+                },
+              }
+            : {}),
+        };
+      }
       break;
     case "terminal_output_chunk":
       const output = update as AcpV2.TerminalOutputChunk;
@@ -237,13 +387,19 @@ export const reduceAcpV2SessionState = (
         ...state,
         info: {
           ...(state.info ?? { sessionId: state.sessionId }),
-          ...(infoUpdate.title !== undefined ? { title: infoUpdate.title } : {}),
-          ...(infoUpdate.updatedAt !== undefined ? { updatedAt: infoUpdate.updatedAt } : {}),
+          ...(infoUpdate.title !== undefined && infoUpdate.title !== null
+            ? { title: infoUpdate.title }
+            : {}),
+          ...(infoUpdate.updatedAt !== undefined && infoUpdate.updatedAt !== null
+            ? { updatedAt: infoUpdate.updatedAt }
+            : {}),
           ...(infoUpdate._meta !== undefined
             ? { _meta: mergeMetadata(state.info?._meta ?? {}, infoUpdate._meta) }
             : {}),
         },
       };
+      if (infoUpdate.title === null) Reflect.deleteProperty(state.info!, "title");
+      if (infoUpdate.updatedAt === null) Reflect.deleteProperty(state.info!, "updatedAt");
       break;
     case "usage_update":
       {
@@ -291,9 +447,49 @@ export const reduceAcpV2SessionState = (
         if (incoming[key] === null) Reflect.deleteProperty(next, key);
       }
       next._meta = mergeMetadata(previous?._meta ?? {}, incoming._meta);
+      if (!previous)
+        state = {
+          ...state,
+          timeline: [...state.timeline, { type: "session-message", id: incoming.messageId }],
+        };
       state = {
         ...state,
         sessionMessages: { ...state.sessionMessages, [incoming.messageId]: next },
+      };
+      break;
+    }
+    case "notice":
+      state = { ...state, notices: [...state.notices, update as AcpV2.Notice] };
+      break;
+    case "compaction_update": {
+      const incoming = update as AcpV2.CompactionUpdate;
+      const previous = state.compactions[incoming.compactionId];
+      const next: AcpV2.CompactionUpdate = {
+        ...(previous ?? { compactionId: incoming.compactionId, status: "in_progress" }),
+        ...incoming,
+        status:
+          incoming.status === null
+            ? "in_progress"
+            : (incoming.status ?? previous?.status ?? "in_progress"),
+        summary: incoming.summary === null ? [] : (incoming.summary ?? previous?.summary ?? []),
+        _meta: mergeMetadata(previous?._meta ?? {}, incoming._meta),
+      };
+      if (incoming.error === null) Reflect.deleteProperty(next, "error");
+      state = { ...state, compactions: { ...state.compactions, [incoming.compactionId]: next } };
+      break;
+    }
+    case "compaction_summary_chunk": {
+      const summary = update as AcpV2.CompactionSummaryChunk;
+      const previous = state.compactions[summary.compactionId];
+      state = {
+        ...state,
+        compactions: {
+          ...state.compactions,
+          [summary.compactionId]: {
+            ...(previous ?? { compactionId: summary.compactionId, status: "in_progress" }),
+            summary: [...(previous?.summary ?? []), summary.content],
+          },
+        },
       };
       break;
     }
@@ -307,11 +503,19 @@ export const reduceAcpV2SessionState = (
       state = {
         ...state,
         sessionMessages: { ...state.sessionMessages, [incoming.messageId]: next },
+        ...(previous
+          ? {}
+          : {
+              timeline: [
+                ...state.timeline,
+                { type: "session-message" as const, id: incoming.messageId },
+              ],
+            }),
       };
       break;
     }
     case "replay_complete":
-      state = { ...state, replayComplete: true };
+      state = { ...state, replayComplete: true, stateSynchronizedAfterReplay: false };
       break;
     default:
       state = { ...state, unhandledNotifications: [...state.unhandledNotifications, notification] };

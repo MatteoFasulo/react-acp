@@ -8,7 +8,7 @@ test.beforeEach(async ({ page }) => {
 
 test("消息回传合并、工具、计划和配置流程", async ({ page }) => {
   await page.getByLabel("Message").fill("hello ACP");
-  await page.getByRole("button", { name: "Send" }).click();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect(
     page.getByText("Mock ACP agent completed the turn.", { exact: false }),
   ).toBeVisible();
@@ -44,4 +44,46 @@ test("快速切换 session 时最新选择获胜", async ({ page }) => {
     "data-active",
     "true",
   );
+});
+
+test("ACP v2 demo renders native updates and answers agent interactions", async ({ page }) => {
+  await page.getByLabel("Protocol").selectOption("2");
+  await expect(page.getByTestId("connection")).toHaveText("ready");
+  await page.getByRole("button", { name: "New session" }).click();
+  await expect(page.getByText("Model", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "/explain" })).toBeVisible();
+  await page.getByLabel("Model").selectOption("smart");
+  await expect(page.getByLabel("Model")).toHaveValue("smart");
+
+  await page.getByLabel("Message").fill("show the v2 features");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByRole("button", { name: "Run once" }).click();
+  await page.getByRole("button", { name: "Accept" }).click();
+
+  await expect(page.getByText("Planning the v2 demonstration.", { exact: false })).toBeVisible();
+  await expect(page.getByText("ACP v2 demo conversation", { exact: false })).toBeVisible();
+  await expect(page.getByText("Research helper", { exact: true })).toBeVisible();
+  await expect(page.getByText("Demo workflow completed", { exact: false }).first()).toBeVisible();
+  await expect(page.getByText("acp-v2-diff", { exact: false })).toBeVisible();
+  await expect(page.getByText("acp-v2-session-reference", { exact: false })).toBeVisible();
+
+  await page.getByRole("button", { name: "External backend message" }).click();
+  await expect(
+    page.getByText("This message was initiated by the mock backend", { exact: false }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Send multimodal prompt" }).click();
+  await page.getByRole("button", { name: "Run once" }).click();
+  await page.getByRole("button", { name: "Accept" }).click();
+  await expect(
+    page.getByText("Prompt accepted with 2 content block(s)", { exact: false }),
+  ).toBeVisible();
+
+  await expect(page.getByRole("button", { name: "Detach frontend" })).toBeVisible();
+  await page.getByRole("button", { name: "Detach frontend" }).click();
+  await expect(page.getByTestId("connection")).toHaveText("closed");
+  await page.getByRole("button", { name: "Reconnect" }).click();
+  await expect(page.getByTestId("connection")).toHaveText("ready");
+  await expect(
+    page.getByText("This message was initiated by the mock backend", { exact: false }),
+  ).toBeVisible();
 });

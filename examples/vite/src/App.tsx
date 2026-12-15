@@ -4,12 +4,17 @@ import {
   AcpConfigOptions,
   AcpModeSelect,
   AcpPlan,
+  AcpPermissionList,
+  AcpV2ConfigOptions,
+  AcpV2CommandMenu,
+  AcpV2ElicitationList,
+  AcpV2SessionActivity,
   useAcpConnection,
   useAcpRuntime,
   useAcpRuntimeExtras,
 } from "@hafbit/react-acp";
 import { MockAcpAdapter } from "./mock-adapter";
-import { createMockV2Stream } from "./mock-v2-agent";
+import { createMockV2Stream, sendExternalV2Update } from "./mock-v2-agent";
 import "./style.css";
 
 function SessionList() {
@@ -48,11 +53,55 @@ function Workbench({ adapter, version }: { adapter: MockAcpAdapter; version: 1 |
           {version === 1 ? (
             <button onClick={() => adapter.dropConnection()}>Drop connection</button>
           ) : null}
-          <button onClick={() => void extras.reconnect()}>Reconnect</button>
+          {version === 2 && extras.state.activeSessionId ? (
+            <button
+              onClick={() =>
+                void sendExternalV2Update(extras.state.activeSessionId!).catch(console.error)
+              }
+            >
+              External backend message
+            </button>
+          ) : null}
+          {version === 2 && extras.state.activeSessionId ? (
+            <button
+              onClick={() =>
+                void extras
+                  .promptV2(extras.state.activeSessionId!, [
+                    { type: "text", text: "Describe the sample image." },
+                    {
+                      type: "image",
+                      mimeType: "image/png",
+                      data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2ioAAAAASUVORK5CYII=",
+                    },
+                  ])
+                  .catch(console.error)
+              }
+            >
+              Send multimodal prompt
+            </button>
+          ) : null}
+          {version === 2 && extras.state.connectionStatus === "ready" ? (
+            <button onClick={() => extras.disconnect()}>Detach frontend</button>
+          ) : (
+            <button onClick={() => void extras.reconnect()}>Reconnect</button>
+          )}
           {version === 1 ? <AcpModeSelect aria-label="Mode" /> : null}
           {version === 1 ? <AcpConfigOptions /> : null}
         </header>
         {version === 1 ? <AcpPlan /> : null}
+        {version === 2 ? <AcpV2ConfigOptions /> : null}
+        {version === 2 ? (
+          <AcpV2CommandMenu
+            onSelect={(text) =>
+              extras.state.activeSessionId
+                ? void extras.promptV2(extras.state.activeSessionId, [{ type: "text", text }])
+                : undefined
+            }
+          />
+        ) : null}
+        {version === 2 ? <AcpV2SessionActivity /> : null}
+        <AcpPermissionList />
+        {version === 2 ? <AcpV2ElicitationList /> : null}
         <ThreadPrimitive.Root>
           <ThreadPrimitive.Viewport>
             <ThreadPrimitive.Messages>
@@ -108,8 +157,22 @@ function RuntimeWorkbench({ version }: { version: 1 | 2 }) {
   );
   const runtime = useAcpRuntime({
     connection,
-    workspace: { cwd: "/mock" },
+    workspace:
+      version === 2
+        ? {
+            cwd: "/mock",
+            additionalDirectories: ["/shared"],
+            v2McpServers: [
+              { type: "http", name: "demo-context", url: "https://mcp.example.test", headers: [] },
+            ],
+            v2SystemPrompt: {
+              mode: "append",
+              content: [{ type: "text", text: "Use the demo output format." }],
+            },
+          }
+        : { cwd: "/mock" },
     protocolVersion: version,
+    v2ClientCapabilities: { elicitation: { form: {}, url: {} } },
     threadId,
     onThreadIdChange: setThreadId,
   });

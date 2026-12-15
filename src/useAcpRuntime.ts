@@ -82,12 +82,19 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
   const v2Session = state.activeSessionId
     ? state.v2?.sessionStates[state.activeSessionId]
     : undefined;
+  const isV2Child = Boolean(
+    state.activeSessionId &&
+    Object.values(state.v2?.sessionStates ?? {}).some(
+      (parent) => parent.subagents[state.activeSessionId!],
+    ),
+  );
   const extras = useMemo<AcpRuntimeExtras>(
     () => ({
       state,
       session,
       v2Session,
       reconnect: () => controller.reconnect(),
+      disconnect: () => controller.disconnect(),
       refreshSessions: () => controller.refreshSessions(),
       authenticate: (methodId) => controller.authenticate(methodId),
       logout: () => controller.logout(),
@@ -98,6 +105,7 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
       deleteSession: (sessionId) => controller.deleteSession(sessionId),
       resumeSession: (sessionId) => controller.resumeSession(sessionId),
       closeSession: (sessionId) => controller.closeSession(sessionId),
+      cancelSession: (sessionId) => controller.cancel(sessionId),
       setMode: async (modeId) => {
         if (!state.activeSessionId) {
           throw new AcpCapabilityError("active session");
@@ -118,6 +126,8 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
         controller.replyToV2Permission(requestId, optionId),
       replyToV2Elicitation: (requestId, response) =>
         controller.replyToV2Elicitation(requestId, response),
+      promptV2: (sessionId, prompt, idempotencyKey) =>
+        controller.promptV2(sessionId, prompt, idempotencyKey),
       cancelV2ToolCall: (sessionId, toolCallId) =>
         controller.cancelV2ToolCall(sessionId, toolCallId),
       cancelV2Terminal: (sessionId, terminalId) =>
@@ -181,6 +191,8 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
       session?.runState === "error" ||
       session?.runState === "running" ||
       session?.runState === "cancelling" ||
+      (state.protocolVersion === 2 && v2Session?.foreground.state === "running") ||
+      isV2Child ||
       session?.access.mode === "read-only" ||
       (state.protocolVersion === 2 && v2Session?.foreground.state === "requires_action"),
     isRunning:

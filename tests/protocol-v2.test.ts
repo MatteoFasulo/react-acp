@@ -39,16 +39,37 @@ const makeV2Pair = (
     info: { name: "v2-fixture", version: "1" },
     capabilities: { session: { delete: {} } },
   }),
+  withElicitation = false,
 ) => {
   let authenticated = false;
   let cancelCount = 0;
   let toolCancelCount = 0;
   let terminalCancelCount = 0;
+  let lastNewSessionParams: AcpV2.NewSessionRequest | undefined;
+  let lastConfigRequest: AcpV2.SetSessionConfigOptionRequest | undefined;
+  let lastPrompt: AcpV2.PromptRequest | undefined;
   const clientToAgent = new TransformStream<Uint8Array, Uint8Array>();
   const agentToClient = new TransformStream<Uint8Array, Uint8Array>();
   const app = v2Agent({ name: "v2-fixture" })
     .onRequest(v2Methods.agent.initialize, ({ params }) => initialization(params))
-    .onRequest(v2Methods.agent.session.new, () => ({ sessionId: "v2-created" }))
+    .onRequest(v2Methods.agent.session.new, ({ params }) => {
+      lastNewSessionParams = params;
+      return {
+        sessionId: "v2-created",
+        configOptions: [
+          {
+            type: "select",
+            configId: "model",
+            name: "Model",
+            currentValue: "small",
+            options: [
+              { value: "small", name: "Small" },
+              { value: "large", name: "Large" },
+            ],
+          },
+        ],
+      };
+    })
     .onRequest(v2Methods.agent.session.list, () => ({
       sessions: [{ sessionId: "v2-listed", cwd: "/workspace", title: "Listed" }],
     }))
@@ -85,6 +106,24 @@ const makeV2Pair = (
     })
     .onRequest(v2Methods.agent.session.close, () => ({}))
     .onRequest(v2Methods.agent.session.delete, () => ({}))
+    .onRequest(v2Methods.agent.session.setConfigOption, ({ params }) => {
+      lastConfigRequest = params;
+      return {
+        configOptions: [
+          {
+            type: "select",
+            configId: "model",
+            name: "Model",
+            currentValue:
+              params.type === "id" && typeof params.value === "string" ? params.value : "small",
+            options: [
+              { value: "small", name: "Small" },
+              { value: "large", name: "Large" },
+            ],
+          },
+        ],
+      };
+    })
     .onRequest(v2Methods.agent.auth.status, () => ({
       state: authenticated ? "authenticated" : "unauthenticated",
     }))
@@ -108,12 +147,25 @@ const makeV2Pair = (
       return {};
     })
     .onRequest(v2Methods.agent.session.prompt, async ({ params, client }) => {
+      lastPrompt = params;
       await client.request(v2Methods.client.session.requestPermission, {
         sessionId: params.sessionId,
         title: "Run tool",
         subject: { type: "tool_call", toolCall: { toolCallId: "tool-1" } },
         options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
       });
+      if (withElicitation) {
+        await client.request(v2Methods.client.elicitation.create, {
+          mode: "form",
+          sessionId: params.sessionId,
+          message: "Choose a deployment target",
+          requestedSchema: {
+            type: "object",
+            properties: { target: { type: "string", enum: ["test", "prod"] } },
+            required: ["target"],
+          },
+        });
+      }
       await client.notify(v2Methods.client.session.update, {
         sessionId: params.sessionId,
         update: {
@@ -156,6 +208,15 @@ const makeV2Pair = (
     get terminalCancelCount() {
       return terminalCancelCount;
     },
+    get lastNewSessionParams() {
+      return lastNewSessionParams;
+    },
+    get lastConfigRequest() {
+      return lastConfigRequest;
+    },
+    get lastPrompt() {
+      return lastPrompt;
+    },
   };
 };
 
@@ -163,6 +224,7 @@ const streamController = (
   createStream: () => ReturnType<typeof makeV2Pair>["stream"] extends () => infer S ? S : never,
   protocolVersion: 1 | 2 = 1,
   supportsV1Fallback = false,
+  extraOptions: Partial<ConstructorParameters<typeof AcpThreadController>[0]> = {},
 ) => {
   const connection =
     protocolVersion === 1
@@ -178,6 +240,7 @@ const streamController = (
     connection,
     workspace: { cwd: "/workspace" },
     protocolVersion,
+    ...extraOptions,
   });
 };
 
@@ -254,6 +317,152 @@ describe("ACP v2 protocol phase one", () => {
     controller.dispose();
   });
 
+  it("sends supported MCP transports and system prompts through native v2 session setup", async () => {
+    const pair = makeV2Pair(() => ({
+      protocolVersion: 2,
+      info: { name: "v2-setup-fixture", version: "1" },
+      capabilities: {
+        session: {
+          mcp: { http: {}, stdio: {} },
+          additionalDirectories: {},
+          systemPrompt: { mode: { override: {} } },
+        },
+      },
+    }));
+    const controller = streamController(pair.stream, 2, false, {
+      workspace: {
+        cwd: "/workspace",
+        additionalDirectories: ["/shared"],
+        v2McpServers: [
+          { type: "http", name: "remote", url: "https://mcp.example.test", headers: [] },
+          { type: "stdio", name: "local", command: "/usr/bin/node", args: ["server.js"] },
+        ],
+        v2SystemPrompt: { mode: "override", content: [{ type: "text", text: "Be concise." }] },
+      },
+    });
+    await controller.connect();
+    await controller.createSession();
+    expect(pair.lastNewSessionParams).toMatchObject({
+      cwd: "/workspace",
+      additionalDirectories: ["/shared"],
+      mcpServers: [
+        { type: "http", name: "remote", url: "https://mcp.example.test" },
+        { type: "stdio", name: "local", command: "/usr/bin/node", args: ["server.js"] },
+      ],
+      systemPrompt: { mode: "override", content: [{ type: "text", text: "Be concise." }] },
+    });
+    const unsupportedPair = makeV2Pair(() => ({
+      protocolVersion: 2,
+      info: { name: "v2-unsupported-mcp", version: "1" },
+      capabilities: { session: { delete: {} } },
+    }));
+    const unsupported = streamController(unsupportedPair.stream, 2, false, {
+      workspace: {
+        cwd: "/workspace",
+        mcpServers: [{ type: "sse", name: "old", url: "https://mcp.test", headers: [] }],
+      },
+    });
+    await unsupported.connect();
+    await expect(unsupported.createSession()).rejects.toMatchObject({
+      code: "ACP_V2_UNSUPPORTED_OPERATION",
+    });
+    unsupported.dispose();
+    controller.dispose();
+  });
+
+  it("applies v2 select configuration and serializes multimodal prompts to the agent", async () => {
+    const pair = makeV2Pair(() => ({
+      protocolVersion: 2,
+      info: { name: "v2-multimodal-fixture", version: "1" },
+      capabilities: {
+        session: {
+          prompt: { image: {}, audio: {}, embeddedContext: {} },
+          delete: {},
+        },
+      },
+    }));
+    const controller = streamController(pair.stream, 2);
+    await controller.connect();
+    const sessionId = await controller.createSession();
+    await controller.setConfigOption(sessionId, "model", "large");
+    expect(pair.lastConfigRequest).toEqual({
+      sessionId,
+      configId: "model",
+      type: "id",
+      value: "large",
+    });
+    const pending = controller.promptV2(sessionId, [
+      { type: "text", text: "describe" },
+      { type: "image", mimeType: "image/png", data: "YQ==" },
+      { type: "audio", mimeType: "audio/wav", data: "Yg==" },
+      { type: "resource", resource: { uri: "file:///workspace/notes.txt", text: "context" } },
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const permission = controller.getState().v2?.pendingInteractions[0];
+    if (!permission) throw new Error("Expected the prompt permission request.");
+    controller.replyToV2Permission(permission.requestId as string | number, "allow-once");
+    await pending;
+    expect(pair.lastPrompt).toMatchObject({
+      sessionId,
+      prompt: [
+        { type: "text", text: "describe" },
+        { type: "image", mimeType: "image/png", data: "YQ==" },
+        { type: "audio", mimeType: "audio/wav", data: "Yg==" },
+        { type: "resource", resource: { uri: "file:///workspace/notes.txt", text: "context" } },
+      ],
+    });
+    expect(typeof pair.lastPrompt?.idempotencyKey).toBe("string");
+    controller.dispose();
+  });
+
+  it("handles elicitation requests and retains interrupted request history for host reconciliation", async () => {
+    const pairs: ReturnType<typeof makeV2Pair>[] = [];
+    const controller = streamController(
+      () => {
+        const pair = makeV2Pair(undefined, true);
+        pairs.push(pair);
+        return pair.stream();
+      },
+      2,
+      false,
+      {
+        v2ClientCapabilities: { elicitation: { form: {} } },
+      },
+    );
+    await controller.connect();
+    const sessionId = await controller.createSession();
+    const prompt = controller.promptV2(sessionId, [{ type: "text", text: "deploy" }]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const permission = controller.getState().v2?.pendingInteractions[0];
+    if (!permission || permission.kind !== "permission")
+      throw new Error("Expected permission request.");
+    controller.replyToV2Permission(permission.requestId as string | number, "allow-once");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const elicitation = controller.getState().v2?.pendingInteractions[0];
+    if (!elicitation || elicitation.kind !== "elicitation")
+      throw new Error("Expected form elicitation.");
+    expect(elicitation.request.mode).toBe("form");
+    controller.replyToV2Elicitation(elicitation.requestId as string | number, {
+      action: "accept",
+      content: { target: "test" },
+    });
+    await prompt;
+    expect(controller.getState().v2?.interactionHistory.map(({ status }) => status)).toEqual([
+      "resolved",
+      "resolved",
+    ]);
+
+    const pendingPrompt = controller.promptV2(sessionId, [{ type: "text", text: "again" }]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    controller.disconnect();
+    await pendingPrompt.catch(() => {});
+    expect(controller.getState().v2?.interactionHistory.at(-1)?.status).toBe("interrupted");
+    await controller.connect();
+    expect(controller.getState().v2?.pendingInteractions).toEqual([]);
+    expect(controller.getState().v2?.interactionHistory.at(-1)?.status).toBe("interrupted");
+    controller.dispose();
+  });
+
   it("replays the selected v2 session after reconnect without cancelling host work", async () => {
     const pairs: ReturnType<typeof makeV2Pair>[] = [];
     const controller = streamController(() => {
@@ -269,6 +478,24 @@ describe("ACP v2 protocol phase one", () => {
     expect(controller.getState().activeSessionId).toBe("v2-listed");
     expect(controller.getState().v2?.sessionStates["v2-listed"]?.rawNotifications).toHaveLength(5);
     expect(pairs.every((pair) => pair.cancelCount === 0)).toBe(true);
+    controller.dispose();
+  });
+
+  it("attaches to a host-managed session that was not returned by session/list", async () => {
+    const pair = makeV2Pair();
+    const controller = streamController(pair.stream, 2);
+    await controller.connect();
+    expect(controller.getState().v2?.sessions.map(({ sessionId }) => sessionId)).toEqual([
+      "v2-listed",
+    ]);
+    await controller.selectSession("host-managed-session");
+    expect(controller.getState().activeSessionId).toBe("host-managed-session");
+    expect(controller.getState().v2?.sessionStates["host-managed-session"]?.replayComplete).toBe(
+      true,
+    );
+    expect(
+      controller.getState().v2?.sessionStates["host-managed-session"]?.stateSynchronizedAfterReplay,
+    ).toBe(true);
     controller.dispose();
   });
 

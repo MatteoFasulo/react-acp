@@ -1,6 +1,7 @@
 "use client";
 
 import type { ComponentPropsWithoutRef, ReactElement, ReactNode } from "react";
+import { useState } from "react";
 import {
   useAcpAuth,
   useAcpCommands,
@@ -10,9 +11,42 @@ import {
   useAcpPlan,
   useAcpRuntimeExtras,
   useAcpUsage,
+  useAcpV2Interactions,
+  useAcpV2Session,
 } from "../hooks";
+import type { AcpV2PendingInteraction } from "../core/types";
 
 type DivProps = ComponentPropsWithoutRef<"div">;
+
+const objectRecord = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+
+const renderV2ConfigChoices = (choices: readonly unknown[]): ReactNode[] =>
+  choices.flatMap((item, index) => {
+    const record = objectRecord(item);
+    if (!record) return [];
+    if (
+      typeof record.groupId === "string" &&
+      typeof record.name === "string" &&
+      Array.isArray(record.options)
+    ) {
+      return [
+        <optgroup key={record.groupId} label={record.name}>
+          {renderV2ConfigChoices(record.options)}
+        </optgroup>,
+      ];
+    }
+    if (typeof record.value === "string" && typeof record.name === "string") {
+      return [
+        <option key={`${record.value}-${index}`} value={record.value}>
+          {record.name}
+        </option>,
+      ];
+    }
+    return [];
+  });
 
 const v2PermissionOptions = (request: unknown): { optionId: string; name: string }[] => {
   if (typeof request !== "object" || request === null || !("options" in request)) return [];
@@ -67,10 +101,9 @@ export function AcpAuthMethods({ children, ...props }: DivProps): ReactElement |
 export function AcpPermissionList({ children, ...props }: DivProps): ReactElement | null {
   const { pending, reply } = useAcpPermissions();
   const extras = useAcpRuntimeExtras();
-  const v2Pending =
-    extras.state.v2?.pendingInteractions.filter(
-      (interaction) => interaction.kind === "permission",
-    ) ?? [];
+  const v2Pending = useAcpV2Interactions().filter(
+    (interaction) => interaction.kind === "permission",
+  );
   if (!pending.length && !v2Pending.length) return null;
   return (
     <div {...props}>
@@ -115,6 +148,242 @@ export function AcpPermissionList({ children, ...props }: DivProps): ReactElemen
         );
       })}
     </div>
+  );
+}
+
+function AcpV2ElicitationPrompt({
+  interaction,
+}: {
+  interaction: AcpV2PendingInteraction;
+}): ReactElement {
+  const extras = useAcpRuntimeExtras();
+  const [content, setContent] = useState("{}");
+  if (interaction.kind !== "elicitation") return <></>;
+  const requestId = interaction.requestId;
+  const request = interaction.request;
+  const isUrl = request.mode === "url" && "url" in request && typeof request.url === "string";
+  const url = "url" in request && typeof request.url === "string" ? request.url : undefined;
+  const schema = "requestedSchema" in request ? request.requestedSchema : undefined;
+  const message =
+    typeof request.message === "string" ? request.message : "The agent requests input.";
+  let parsed: Record<string, unknown> | undefined;
+  try {
+    const value: unknown = JSON.parse(content);
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      parsed = value as Record<string, unknown>;
+    }
+  } catch {
+    parsed = undefined;
+  }
+  return (
+    <fieldset>
+      <legend>Agent needs input</legend>
+      <p>{message}</p>
+      {isUrl ? (
+        <a href={url} target="_blank" rel="noreferrer">
+          Continue at {url}
+        </a>
+      ) : (
+        <>
+          <pre>{JSON.stringify(schema, null, 2)}</pre>
+          <textarea
+            aria-label="Elicitation response JSON"
+            value={content}
+            onChange={(event) => setContent(event.currentTarget.value)}
+          />
+        </>
+      )}
+      {requestId !== null ? (
+        <>
+          <button
+            type="button"
+            disabled={!isUrl && parsed === undefined}
+            onClick={() =>
+              extras.replyToV2Elicitation(
+                requestId,
+                isUrl ? { action: "accept" } : { action: "accept", content: parsed },
+              )
+            }
+          >
+            Accept
+          </button>
+          <button
+            type="button"
+            onClick={() => extras.replyToV2Elicitation(requestId, { action: "decline" })}
+          >
+            Decline
+          </button>
+          <button
+            type="button"
+            onClick={() => extras.replyToV2Elicitation(requestId, { action: "cancel" })}
+          >
+            Cancel
+          </button>
+        </>
+      ) : null}
+    </fieldset>
+  );
+}
+
+/** Renders ACP v2 form and URL elicitation requests with explicit responses. */
+export function AcpV2ElicitationList({ children, ...props }: DivProps): ReactElement | null {
+  const pending = useAcpV2Interactions().filter(
+    (interaction) => interaction.kind === "elicitation",
+  );
+  if (!pending.length) return null;
+  return (
+    <div {...props}>
+      {children}
+      {pending.map((interaction) =>
+        interaction.requestId === null ? null : (
+          <AcpV2ElicitationPrompt
+            key={`${typeof interaction.requestId}:${interaction.requestId}`}
+            interaction={interaction}
+          />
+        ),
+      )}
+    </div>
+  );
+}
+
+/** Renders all advertised ACP v2 configuration option types known to the SDK. */
+export function AcpV2ConfigOptions({ children, ...props }: DivProps): ReactElement | null {
+  const session = useAcpV2Session();
+  const extras = useAcpRuntimeExtras();
+  const options = session?.configOptions ?? [];
+  if (!options.length) return null;
+  return (
+    <div {...props}>
+      {children}
+      {options.map((option) => (
+        <label key={option.configId} title={option.description ?? undefined}>
+          <span>{option.name}</span>
+          {option.type === "boolean" &&
+          "currentValue" in option &&
+          typeof option.currentValue === "boolean" ? (
+            <input
+              type="checkbox"
+              checked={option.currentValue}
+              onChange={(event) =>
+                void extras.setConfigOption(option.configId, event.currentTarget.checked)
+              }
+            />
+          ) : option.type === "select" &&
+            "currentValue" in option &&
+            typeof option.currentValue === "string" &&
+            "options" in option &&
+            Array.isArray(option.options) ? (
+            <select
+              value={option.currentValue}
+              onChange={(event) =>
+                void extras.setConfigOption(option.configId, event.currentTarget.value)
+              }
+            >
+              {renderV2ConfigChoices(option.options)}
+            </select>
+          ) : (
+            <code>{option.type}</code>
+          )}
+        </label>
+      ))}
+    </div>
+  );
+}
+
+/** Renders the ACP v2 commands advertised for the active session. */
+export function AcpV2CommandMenu({
+  onSelect,
+  children,
+  ...props
+}: Omit<DivProps, "onSelect"> & { onSelect?: (prompt: string) => void }): ReactElement | null {
+  const commands = useAcpV2Session()?.availableCommands ?? [];
+  if (!commands.length) return null;
+  return (
+    <div {...props}>
+      {children}
+      {commands.flatMap((command) =>
+        command.type === "command" ? (
+          <button
+            type="button"
+            key={command.name}
+            title={command.description}
+            onClick={() => onSelect?.(`/${command.name}`)}
+          >
+            /{command.name}
+          </button>
+        ) : (
+          []
+        ),
+      )}
+    </div>
+  );
+}
+
+/** Displays ACP v2 plans, terminals, background work, and extension updates. */
+export function AcpV2SessionActivity({ children, ...props }: DivProps): ReactElement | null {
+  const session = useAcpV2Session();
+  const extras = useAcpRuntimeExtras();
+  if (!session) return null;
+  const hasActivity =
+    Object.keys(session.plans).length > 0 ||
+    Object.keys(session.terminals).length > 0 ||
+    session.background !== null ||
+    session.notices.length > 0 ||
+    Object.keys(session.compactions).length > 0;
+  if (!hasActivity) return null;
+  return (
+    <section {...props}>
+      {children}
+      <h3>ACP v2 activity</h3>
+      <pre>
+        {JSON.stringify(
+          {
+            foreground: session.foreground,
+            background: session.background,
+            plans: session.plans,
+            terminals: session.terminals,
+            terminalOutputChunks: session.terminalOutputChunks,
+            notices: session.notices,
+            compactions: session.compactions,
+          },
+          null,
+          2,
+        )}
+      </pre>
+      {Object.values(session.subagents).map((subagent) => (
+        <div key={subagent.sessionId}>
+          <strong>{subagent.title ?? subagent.sessionId}</strong>
+          {subagent.description ? <p>{subagent.description}</p> : null}
+          {subagent.capabilities?.cancel != null ? (
+            <button type="button" onClick={() => void extras.cancelSession(subagent.sessionId)}>
+              Cancel {subagent.title ?? subagent.sessionId}
+            </button>
+          ) : null}
+        </div>
+      ))}
+      {Object.values(session.tools).map((tool) =>
+        tool.value.capabilities?.cancel != null ? (
+          <button
+            type="button"
+            key={`tool-${tool.toolCallId}`}
+            onClick={() => void extras.cancelV2ToolCall(session.sessionId, tool.toolCallId)}
+          >
+            Cancel {tool.value.title ?? tool.toolCallId}
+          </button>
+        ) : null,
+      )}
+      {Object.values(session.terminals).map((terminal) =>
+        terminal.capabilities?.cancel != null ? (
+          <button
+            type="button"
+            key={`terminal-${terminal.terminalId}`}
+            onClick={() => void extras.cancelV2Terminal(session.sessionId, terminal.terminalId)}
+          >
+            Cancel terminal {terminal.terminalId}
+          </button>
+        ) : null,
+      )}
+    </section>
   );
 }
 
