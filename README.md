@@ -1,139 +1,147 @@
 # react-acp
 
-`react-acp` 将 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 会话投影为 [assistant-ui](https://www.assistant-ui.com/) runtime。ACP session 是线程权威来源；消息、推理、工具调用、权限、计划、模式、配置与用量由协议事件驱动。
+`react-acp` connects [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agents to [assistant-ui](https://www.assistant-ui.com/) runtimes. ACP remains the source of truth for sessions and protocol events; the library adapts those events to assistant-ui and exposes React hooks and unstyled UI primitives.
 
-> 当前状态：ACP v1 默认启用；ACP v2 Preview 为显式 opt-in，并使用官方 TypeScript SDK `2.15.0` 的 experimental v2 API。v2 API 仍可能随 SDK 版本发生不兼容变化。
+ACP v1 is enabled by default. ACP v2 Preview is opt-in and uses the official TypeScript SDK's experimental v2 entry point. The v2 API may change with future SDK releases.
 
-## 安装
+## Install
 
-从 npm 安装：
+Install the runtime and its React peers with Bun:
 
 ```bash
 bun add @hafbit/react-acp @assistant-ui/react react
 ```
 
-或从 [JSR](https://jsr.io/@hafbit/react-acp) 安装同一版本的 TypeScript
-源码包：
+Or with npm:
+
+```bash
+npm install @hafbit/react-acp @assistant-ui/react react
+```
+
+The package is also available from [JSR](https://jsr.io/@hafbit/react-acp):
 
 ```bash
 bun add jsr:@hafbit/react-acp @assistant-ui/react react
 ```
 
-## 最小用法
+## Add it to a React app
+
+Create an ACP stream with your existing host or gateway and pass it to `useAcpRuntime`. A browser app cannot launch a local stdio process directly, so the host is responsible for providing a browser-compatible transport such as WebSocket or HTTP streaming.
 
 ```tsx
+import type { ReactNode } from "react";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import { useAcpRuntime } from "@hafbit/react-acp";
 
-export function AcpProvider({ children }: { children: React.ReactNode }) {
+function AcpProvider({ children }: { children: ReactNode }) {
   const runtime = useAcpRuntime({
     connection: {
       type: "stream",
-      createStream: ({ signal }) => connectYourTransport(signal),
+      createStream: ({ signal }) => connectYourAcpHost({ signal }),
     },
-    workspace: { cwd: "/absolute/project/path", mcpServers: [] },
+    workspace: { cwd: "/absolute/project/path" },
   });
 
   return <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>;
 }
 ```
 
-浏览器不能直接启动本地 stdio Agent。浏览器应用应由宿主注入 WebSocket/HTTP Stream，或注入自定义 `AcpClientAdapter`。本包不会替应用获得文件系统或终端权限。
+`createStream` must return the official ACP SDK `Stream` type. The host owns authentication secrets, session persistence, filesystem access, and execution. `react-acp` does not launch agents or grant filesystem or terminal permissions.
 
-高层 adapter、纯 reducer/projector 和结构化错误从 `@hafbit/react-acp/core` 导出；认证、计划、模式、配置、命令、权限和 ACP artifact 的无样式组件从 `@hafbit/react-acp/primitives` 导出。主入口同时提供对应 hooks。
+When the agent or workspace changes, key the provider by its identity so the runtime reconnects with the new configuration:
 
-`connection`、`workspace`、`clientServices`、`clientCapabilities` 和 `clientInfo` 是 Provider 的身份配置。切换 Agent 或 Workspace 时用 React `key` 重建 Provider；`threadId` 是标准受控属性，`onError`、`onThreadIdChange` 等回调可动态更新：
+```tsx
+<AcpProvider key={`${agent.id}:${workspace.cwd}`} />
+```
 
-ACP v1 remains the default. To opt into v2, provide both SDK stream types so a v1 agent can be retried on a fresh connection:
+## Use ACP v2 Preview
+
+Keep the v1 stream factory alongside the v2 factory if the application should fall back to a v1-only agent. Fallback uses a fresh v1 connection. A `v2-stream` source is also available for a v2-only host.
 
 ```tsx
 const runtime = useAcpRuntime({
   protocolVersion: 2,
   connection: {
     type: "stream",
-    createStream: ({ signal }) => createV1SdkStream(signal),
-    createV2Stream: ({ signal }) => createV2SdkStream(signal),
+    createStream: ({ signal }) => connectV1({ signal }),
+    createV2Stream: ({ signal }) => connectV2({ signal }),
   },
   workspace: { cwd: "/absolute/project/path" },
 });
 ```
 
-V2 creates, lists, resumes, closes and deletes sessions when the agent advertises deletion. Prompt calls resolve when a user message is inserted; `state_update` tracks ongoing execution independently. Native v2 messages, ordered streaming chunks, reasoning, tool calls, plans, configuration, usage, terminals, subagents, session references and unknown notifications remain in v2-shaped state and project into assistant-ui. Composer text and supported image, audio and resource attachments are serialized only when the agent advertises those prompt capabilities. Permission requests use the built-in permission primitive; elicitation is exposed to application UI and the demo includes a form flow. V2 setup accepts SDK-supported HTTP and stdio MCP servers and system prompt overrides when negotiated. V2 has no session modes or client-owned filesystem/terminal services. See the [capability matrix](./docs/protocol-capability-matrix.md) and [external host example](./docs/external-host-adapter.md) for current coverage and connection ownership guidance.
+V2 supports native message and tool updates, reasoning, plans, configuration, commands, usage, permission and elicitation requests, session references, subagent relationships, agent terminal output, structured diffs, and unknown notifications. Image, audio, and resource prompt blocks are sent when supported by the agent's negotiated capabilities. MCP servers and system prompt overrides can be configured through the v2 workspace options when negotiated.
+
+V2 is a Preview protocol. The pinned SDK client initializes as v2; v1 fallback is available when a peer rejects the v2 initialization and the caller provided both stream factories. Pending permission or elicitation requests belong to their original SDK connection. After reconnect, the host or agent must issue a new request if the interaction is still needed. See the [capability matrix](./docs/protocol-capability-matrix.md) and [external host guide](./docs/external-host-adapter.md) for details.
+
+## Runtime API
+
+### `useAcpRuntime(options)`
+
+Creates an assistant-ui runtime. Its main options are:
+
+| Option                                               | Purpose                                                                                   |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `connection`                                         | Select an SDK `stream`, `v2-stream`, or custom v1 `adapter`.                              |
+| `workspace`                                          | Set `cwd`, MCP servers, additional directories, and v2 system prompt options.             |
+| `protocolVersion`                                    | Choose ACP v1 (default) or opt into v2.                                                   |
+| `threadId`                                           | Attach to a controlled existing session.                                                  |
+| `onThreadIdChange`                                   | Observe session selection and creation.                                                   |
+| `clientCapabilities`, `clientServices`, `clientInfo` | Configure capabilities and host-provided services.                                        |
+| `extensions`                                         | Interpret application-owned ACP `_meta` fields without adding vendor assumptions to core. |
+| `onError`                                            | Receive asynchronous connection and runtime errors.                                       |
+
+See the exported `AcpRuntimeOptions` type for the full option set.
+
+### Hooks
+
+- `useAcpConnection()` — connection status, errors, capabilities, and reconnect.
+- `useAcpSession()` — active v1 session state; v2 session state is available in `useAcpRuntimeExtras().v2Session`.
+- `useAcpRuntimeExtras()` — create, select, load, resume, close, delete, cancel, authenticate, configure, and reply to interactions.
+- `useAcpAuth()`, `useAcpPermissions()`, `useAcpPlan()`, `useAcpCommands()`, `useAcpModes()`, `useAcpConfigOptions()`, `useAcpUsage()` — focused v1 state and actions.
+- `useAcpThreadState()` — full public runtime state.
+
+V2 prompt blocks can be submitted with `extras.promptV2(sessionId, content, idempotencyKey?)`. The standard assistant-ui composer serializes supported text and attachment content based on negotiated prompt capabilities.
+
+### UI primitives
+
+The package includes unstyled components that applications can compose or replace:
+
+- V1: `AcpAuthMethods`, `AcpPermissionList`, `AcpPlan`, `AcpModeSelect`, `AcpConfigOptions`, `AcpCommandMenu`, `AcpUsage`.
+- V2: `AcpV2ElicitationList`, `AcpV2ConfigOptions`, `AcpV2CommandMenu`, `AcpV2SessionActivity`.
+- ACP artifacts: `AcpToolArtifact`, `AcpDiff`, `AcpTerminal`, `AcpResource`, `AcpUnsupported`, `AcpDataPart`.
+
+## Package entry points
+
+| Import                         | Use                                                                                                |
+| ------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `@hafbit/react-acp`            | React runtime, hooks, types, and common primitives.                                                |
+| `@hafbit/react-acp/core`       | Controller, SDK adapters, reducers, projectors, serializers, and errors for headless integrations. |
+| `@hafbit/react-acp/primitives` | Unstyled ACP React components.                                                                     |
 
 ```tsx
-function AgentRuntime({ agent, workspace, children }: Props) {
-  return (
-    <AcpProvider key={`${agent.id}:${workspace.cwd}`} agent={agent} workspace={workspace}>
-      {children}
-    </AcpProvider>
-  );
-}
-```
-
-`useAcpRuntimeExtras()` 提供 `reconnect`、完整分页的 `refreshSessions` 和 session 生命周期方法。消息 metadata 只保留该消息自己的完整 ACP notifications；session 最新状态、工具通知和未知扩展通过 extras 中的公开 core state 读取。
-
-应用可以通过 `extensions` 注入 `AcpRuntimeExtensionAdapter`，解释自身拥有的私有
-`_meta`：`sessionAccess` 决定 load/resume 后的读写能力，`messagePhase` 决定消息分段。
-本包默认不识别任何厂商命名空间，未知字段和原始 `_meta` 始终保留。
-
-## 入口与 API
-
-| 入口                           | 适用场景                         | 主要导出                                                                                 |
-| ------------------------------ | -------------------------------- | ---------------------------------------------------------------------------------------- |
-| `@hafbit/react-acp`            | React 应用的常规集成             | `useAcpRuntime`、ACP hooks、常用无样式组件与公开类型                                     |
-| `@hafbit/react-acp/core`       | 自定义宿主、transport 或状态投影 | `AcpThreadController`、`SdkAcpClientAdapter`、reducer、projector、serializer、错误和类型 |
-| `@hafbit/react-acp/primitives` | 自定义 ACP 交互界面              | 认证、权限、计划、模式、配置、命令、用量、Diff、Terminal、Resource 和 Unsupported 组件   |
-
-```tsx
-import { useAcpRuntime } from "@hafbit/react-acp";
+import { useAcpRuntime, useAcpRuntimeExtras } from "@hafbit/react-acp";
 import { AcpThreadController } from "@hafbit/react-acp/core";
 import { AcpPermissionList } from "@hafbit/react-acp/primitives";
 ```
 
-设计与验收资料：
+The existing v1 `AcpClientAdapter` integration remains supported. The library does not provide a second execution engine or persistence layer; for externally managed sessions, see the [host adapter example](./docs/external-host-adapter.md).
 
-- [需求基线](./docs/requirements.md)
-- [架构设计](./docs/architecture.md)
-- [ACP v1/v2 能力矩阵](./docs/protocol-capability-matrix.md)
-- [外部执行宿主集成](./docs/external-host-adapter.md)
-- [Codex/OpenCode 人工 smoke](./docs/manual-smoke.md)
-- [版本发布与 npm OIDC](./docs/releasing.md)
+## Run the example app
 
-完整可控示例位于 `examples/vite`：
+From a clone of this repository:
 
 ```bash
 bun install
 bun run --cwd examples/vite dev
 ```
 
-## English
-
-`react-acp` is a version-aware ACP v1 and v2 Preview runtime adapter for assistant-ui. V1 remains the default. V2 uses the official TypeScript SDK's experimental v2 entrypoint, keeps its state and notifications in native v2 types, and projects supported messages, tools, plans, and session data into assistant-ui.
-
-The package does not launch agents, provide a gateway, persist sessions, or grant filesystem/terminal access. Applications inject an ACP v1 stream, a versioned stream pair for fallback, a v2 wire stream, or the existing v1 `AcpClientAdapter`.
-
-The package exposes three entrypoints: the default React runtime and hooks,
-`@hafbit/react-acp/core` for headless integration, and
-`@hafbit/react-acp/primitives` for unstyled ACP UI components.
-
-Install and use the same minimal provider API:
+The Vite workbench demonstrates both protocol versions with local mock agents. Run the full automated check suite with:
 
 ```bash
-bun add @hafbit/react-acp @assistant-ui/react react
+bun run check
 ```
 
-The same TypeScript source package is also published on
-[JSR](https://jsr.io/@hafbit/react-acp):
+## Credits and license
 
-```bash
-bun add jsr:@hafbit/react-acp @assistant-ui/react react
-```
-
-```tsx
-const runtime = useAcpRuntime({
-  connection: { type: "adapter", adapter: yourAcpAdapter },
-  workspace: { cwd: "/absolute/project/path" },
-});
-
-return <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>;
-```
+This project was originally created by [Witon AI](https://github.com/witon-ai). It is distributed under the [MIT License](./LICENSE); see the repository history for project development and contributions.
