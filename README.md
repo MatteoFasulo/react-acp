@@ -1,27 +1,48 @@
 # react-acp
 
+> **Unstable fork:** This repository is a fork of [`hafbit/react-acp`](https://github.com/hafbit/react-acp). It is experimental, may change without notice, and is not an official release of the upstream package. The current source checkout has not been published as a new package version.
+
 `react-acp` connects [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agents to [assistant-ui](https://www.assistant-ui.com/) runtimes. ACP remains the source of truth for sessions and protocol events; the library adapts those events to assistant-ui and exposes React hooks and unstyled UI primitives.
 
 ACP v1 is enabled by default. ACP v2 Preview is opt-in and uses the official TypeScript SDK's experimental v2 entry point. The v2 API may change with future SDK releases.
 
-## Install
+## Install a published release
 
-Install the runtime and its React peers with Bun:
+The published npm and JSR package is currently version `0.1.9`. It is a prior release and does not include unreleased changes from this repository. Install it with Bun:
 
 ```bash
-bun add @hafbit/react-acp @assistant-ui/react react
+bun add @hafbit/react-acp@0.1.9 @assistant-ui/react react
 ```
 
 Or with npm:
 
 ```bash
-npm install @hafbit/react-acp @assistant-ui/react react
+npm install @hafbit/react-acp@0.1.9 @assistant-ui/react react
 ```
 
-The package is also available from [JSR](https://jsr.io/@hafbit/react-acp):
+The same prior release is available from [JSR](https://jsr.io/@hafbit/react-acp):
 
 ```bash
-bun add jsr:@hafbit/react-acp @assistant-ui/react react
+bun add jsr:@hafbit/react-acp@0.1.9 @assistant-ui/react react
+```
+
+Registry packages are published by their package maintainer. This repository does not automatically publish releases, and the ACP v2 work in the source tree is not part of `0.1.9`.
+
+## Use the current source checkout
+
+To try the code in this repository before a new registry release, clone and build it:
+
+```bash
+git clone https://github.com/MatteoFasulo/react-acp.git
+cd react-acp
+bun install
+bun run build
+```
+
+From another local project, install that built checkout by path (adjust the relative path as needed):
+
+```bash
+bun add file:../react-acp
 ```
 
 ## Add it to a React app
@@ -144,4 +165,4 @@ bun run check
 
 ## Credits and license
 
-This project was originally created by [Witon AI](https://github.com/witon-ai). It is distributed under the [MIT License](./LICENSE); see the repository history for project development and contributions.
+This fork builds on [`hafbit/react-acp`](https://github.com/hafbit/react-acp), originally created by [Witon AI](https://github.com/hafbit). The upstream project and its authors retain credit for their original work. This repository is distributed under the [MIT License](./LICENSE); see the repository history for subsequent changes and contributions.
