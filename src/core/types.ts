@@ -45,6 +45,8 @@ import type {
   WaitForTerminalExitResponse,
   WriteTextFileRequest,
 } from "@agentclientprotocol/sdk";
+import type * as AcpV2 from "@agentclientprotocol/sdk/experimental/v2";
+import type { Stream as AcpV2Stream } from "@agentclientprotocol/sdk/experimental/v2";
 import type {
   AssistantRuntime,
   ExternalStoreSharedOptions,
@@ -73,6 +75,10 @@ export type AcpWorkspace = {
   cwd: string;
   /** MCP servers made available to the session. Defaults to an empty list. */
   mcpServers?: readonly McpServer[];
+  /** ACP v2 MCP servers; v1 `mcpServers` are converted only for shared HTTP/stdio transports. */
+  v2McpServers?: readonly AcpV2.McpServer[];
+  /** ACP v2 system prompt, sent only when the Agent advertises `session.systemPrompt`. */
+  v2SystemPrompt?: AcpV2.SystemPrompt;
   /** Extra absolute workspace paths, sent only when the agent advertises support. */
   additionalDirectories?: readonly string[];
 };
@@ -83,9 +89,13 @@ export type AcpStreamFactory = (context: {
   signal: AbortSignal;
 }) => MaybePromise<Stream>;
 
+/** Creates an ACP v2 SDK wire stream. */
+export type AcpV2StreamFactory = (context: { signal: AbortSignal }) => MaybePromise<AcpV2Stream>;
+
 /** Configures either an SDK stream or a fully custom ACP client adapter. */
 export type AcpConnectionSource =
-  | { type: "stream"; createStream: AcpStreamFactory }
+  | { type: "stream"; createStream: AcpStreamFactory; createV2Stream?: AcpV2StreamFactory }
+  | { type: "v2-stream"; createV2Stream: AcpV2StreamFactory }
   | { type: "adapter"; adapter: AcpClientAdapter };
 
 /** Optional host filesystem services that an ACP agent may call. */
@@ -351,8 +361,91 @@ export type AcpSessionState = {
   error?: unknown;
 };
 
+/** Message upsert stored with native ACP v2 content and metadata. */
+export type AcpV2MessageRecord = {
+  messageId: string;
+  role: "user" | "assistant" | "thought";
+  content: readonly AcpV2.ContentBlock[];
+  metadata: Readonly<Record<string, unknown>>;
+  /** Native assistant-ui tool calls associated with this message in arrival order. */
+  toolCallIds: readonly string[];
+  /** Ordered projection items retain the interleaving of chunks and tool calls. */
+  items: readonly ({ type: "content"; index: number } | { type: "tool"; id: string })[];
+  /** Completion derived from v2 foreground state snapshots. */
+  status?: "running" | "complete" | "cancelled" | "error" | "other";
+  rawNotifications: readonly AcpV2.UpdateSessionNotification[];
+};
+
+/** Session metadata can be incomplete for child sessions and live updates. */
+export type AcpV2SessionInfo = Partial<AcpV2.SessionInfo> & { sessionId: string };
+
+/** A v2 tool call patched by `tool_call_update` and content chunks. */
+export type AcpV2ToolCallRecord = {
+  toolCallId: string;
+  value: AcpV2.ToolCallUpdate;
+  rawNotifications: readonly AcpV2.UpdateSessionNotification[];
+};
+
+/** Session state using ACP v2's independent foreground and background lifecycle. */
+export type AcpV2SessionState = {
+  sessionId: string;
+  info?: AcpV2SessionInfo;
+  foreground: AcpV2.StateUpdate;
+  /** True after a `state_update` received after the most recent `replay_complete`. */
+  stateSynchronizedAfterReplay: boolean;
+  background: readonly AcpV2.BackgroundWork[] | null;
+  messages: readonly AcpV2MessageRecord[];
+  tools: Readonly<Record<string, AcpV2ToolCallRecord>>;
+  plans: Readonly<Record<string, AcpV2.PlanUpdateContent>>;
+  terminals: Readonly<Record<string, AcpV2.TerminalUpdate>>;
+  terminalOutputChunks: Readonly<Record<string, readonly string[]>>;
+  timeline: readonly (
+    | { type: "message"; id: string }
+    | { type: "tool"; id: string }
+    | { type: "session-message"; id: string }
+  )[];
+  foregroundMessageIds: readonly string[];
+  /** Most recently completed foreground message IDs for repeated idle snapshots. */
+  completedMessageIds: readonly string[];
+  configOptions: readonly AcpV2.SessionConfigOption[];
+  availableCommands: readonly AcpV2.AvailableCommand[];
+  usage?: AcpV2.UsageUpdate;
+  subagents: Readonly<Record<string, AcpV2.SubagentUpdate>>;
+  sessionMessages: Readonly<Record<string, AcpV2.SessionMessage>>;
+  notices: readonly AcpV2.Notice[];
+  compactions: Readonly<Record<string, AcpV2.CompactionUpdate>>;
+  rawNotifications: readonly AcpV2.UpdateSessionNotification[];
+  unhandledNotifications: readonly AcpV2.UpdateSessionNotification[];
+  replayComplete: boolean;
+  pendingInteractions: readonly AcpV2PendingInteraction[];
+};
+
+/** Native permission or elicitation requests awaiting a host response. */
+export type AcpV2PendingInteraction =
+  | {
+      requestId: string | number | null;
+      sessionId: string;
+      kind: "permission";
+      request: AcpV2.RequestPermissionRequest;
+    }
+  | {
+      requestId: string | number | null;
+      sessionId?: string;
+      kind: "elicitation";
+      request: AcpV2.CreateElicitationRequest;
+    };
+
+/** Connection-scoped request history, retained so hosts can reconcile after reconnect. */
+export type AcpV2InteractionRecord = {
+  interaction: AcpV2PendingInteraction;
+  status: "pending" | "resolved" | "cancelled" | "interrupted";
+  response?: AcpV2.RequestPermissionResponse | AcpV2.CreateElicitationResponse;
+};
+
 /** Complete connection and session repository managed by one ACP controller. */
 export type AcpThreadState = {
+  /** Protocol version selected for this connection, when initialized. */
+  protocolVersion?: 1 | 2;
   /** Current connection lifecycle status. */
   connectionStatus: AcpConnectionStatus;
   /** Latest connection failure. */
@@ -371,6 +464,15 @@ export type AcpThreadState = {
   preparedSessionId?: string;
   /** Session projected as the active assistant-ui thread. */
   activeSessionId?: string;
+  /** Version-specific ACP v2 state; never projected through the v1 reducer. */
+  v2?: {
+    initializeResponse: AcpV2.InitializeResponse;
+    sessions: readonly AcpV2.SessionInfo[];
+    sessionStates: Readonly<Record<string, AcpV2SessionState>>;
+    rawNotifications: readonly AcpV2.UpdateSessionNotification[];
+    pendingInteractions: readonly AcpV2PendingInteraction[];
+    interactionHistory: readonly AcpV2InteractionRecord[];
+  };
 };
 
 /** Event union consumed by {@link reduceAcpThreadState}. */
@@ -445,8 +547,12 @@ export type AcpRuntimeExtras = {
   state: AcpThreadState;
   /** Active session derived from {@link AcpThreadState}. */
   session: AcpSessionState | undefined;
+  /** Active ACP v2 session, kept in its native protocol model. */
+  v2Session: AcpV2SessionState | undefined;
   /** Reopens the ACP transport and repeats initialization. */
   reconnect(): Promise<void>;
+  /** Detaches this frontend connection without cancelling backend-owned ACP work. */
+  disconnect(): void;
   /** Reloads the complete paginated ACP session list. */
   refreshSessions(): Promise<void>;
   /** Authenticates using one advertised method ID. */
@@ -467,12 +573,28 @@ export type AcpRuntimeExtras = {
   resumeSession(sessionId: string): Promise<void>;
   /** Closes a session when supported by the agent. */
   closeSession(sessionId: string): Promise<void>;
+  /** Cancels foreground work; v2 child sessions require advertised cancel support. */
+  cancelSession(sessionId: string): Promise<void>;
   /** Changes the active session mode. */
   setMode(modeId: string): Promise<void>;
   /** Changes an advertised configuration option on the active session. */
   setConfigOption(configId: string, value: string | boolean): Promise<void>;
   /** Resolves or cancels a pending tool permission. */
   replyToPermission(toolCallId: string, optionId?: string): Promise<void>;
+  /** Resolves a native v2 permission request, or cancels it when optionId is omitted. */
+  replyToV2Permission(requestId: string | number, optionId?: string): void;
+  /** Resolves a native v2 elicitation request from the host UI. */
+  replyToV2Elicitation(requestId: string | number, response: AcpV2.CreateElicitationResponse): void;
+  /** Sends a typed ACP v2 prompt; callers can reuse the same key for an uncertain retry. */
+  promptV2(
+    sessionId: string,
+    prompt: readonly AcpV2.ContentBlock[],
+    idempotencyKey?: string,
+  ): Promise<AcpV2.PromptResponse>;
+  /** Requests cancellation of a v2 tool call when the Agent advertised support. */
+  cancelV2ToolCall(sessionId: string, toolCallId: string): Promise<void>;
+  /** Requests cancellation of a v2 terminal when the Agent advertised support. */
+  cancelV2Terminal(sessionId: string, terminalId: string): Promise<void>;
 };
 
 /** Connection-focused value returned by {@link useAcpConnection}. */
@@ -490,7 +612,7 @@ export type AcpConnectionHookState = {
 /** Authentication-focused value returned by {@link useAcpAuth}. */
 export type AcpAuthHookState = {
   /** Methods advertised by the agent. */
-  methods: readonly AuthMethod[];
+  methods: readonly (AuthMethod | AcpV2.AuthMethod)[];
   /** Whether authentication must finish before sessions can be used. */
   required: boolean;
   /** Authenticates with one advertised method. */
@@ -511,12 +633,26 @@ export type AcpPermissionsHookState = {
 export type AcpRuntimeOptions = ExternalStoreSharedOptions & {
   /** Provider identity: ACP stream factory or custom adapter. Rebuild with a React key to change. */
   connection: AcpConnectionSource;
+  /** ACP protocol version to request. Defaults to v1; v2 remains opt-in. */
+  protocolVersion?: 1 | 2;
   /** Provider identity: workspace supplied to session operations. Rebuild with a React key to change. */
   workspace: AcpWorkspace;
   /** Provider identity: host services exposed to the agent. Rebuild with a React key to change. */
   clientServices?: AcpClientServices;
   /** Provider identity: additional client capabilities. Rebuild with a React key to change. */
   clientCapabilities?: ClientCapabilities;
+  /** ACP v2 client capabilities, sent only when `protocolVersion` is 2. */
+  v2ClientCapabilities?: AcpV2.ClientCapabilities;
+  /** Handles native ACP v2 permission requests. Omission safely declines them. */
+  onV2PermissionRequest?: (
+    request: AcpV2.RequestPermissionRequest,
+    context: { requestId: string | number | null; signal: AbortSignal },
+  ) => MaybePromise<AcpV2.RequestPermissionResponse>;
+  /** Handles native ACP v2 elicitation requests. Omission safely declines them. */
+  onV2ElicitationRequest?: (
+    request: AcpV2.CreateElicitationRequest,
+    context: { requestId: string | number | null; signal: AbortSignal },
+  ) => MaybePromise<AcpV2.CreateElicitationResponse>;
   /** Provider identity: application-owned interpretation of opaque ACP extensions. */
   extensions?: AcpRuntimeExtensionAdapter;
   /** Controlled ACP session ID to select after connection. */

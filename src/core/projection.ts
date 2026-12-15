@@ -1,6 +1,7 @@
 import { ExportedMessageRepository } from "@assistant-ui/react";
 import type { ContentBlock, PermissionOptionKind, ToolCallContent } from "@agentclientprotocol/sdk";
 import { errorMessage } from "./internal-errors";
+import type * as AcpV2 from "@agentclientprotocol/sdk/experimental/v2";
 import type {
   AcpMessagePiece,
   AcpMessageRecord,
@@ -9,6 +10,7 @@ import type {
   AcpSessionState,
   AcpThreadState,
   AcpToolCallRecord,
+  AcpV2SessionState,
 } from "./types";
 
 type ProjectedPart = Exclude<AcpProjectedMessage["content"], string>[number];
@@ -118,9 +120,21 @@ const normalizeObject = (value: unknown): Record<string, unknown> =>
 
 const normalizeToolContent = (content: readonly ToolCallContent[] | null | undefined) =>
   content?.map((part) => {
-    if (part.type === "diff") return { ...part, type: "diff" };
-    if (part.type === "terminal") return { ...part, type: "terminal" };
-    return { type: "content", content: part.content };
+    switch (part.type) {
+      case "diff":
+      case "terminal":
+      case "session":
+        return { ...part };
+
+      case "content":
+        return {
+          type: "content" as const,
+          content: part.content,
+        };
+
+      default:
+        return part;
+    }
   });
 
 function projectTool(tool: AcpToolCallRecord): ProjectedPart {
@@ -476,4 +490,310 @@ export function projectAcpThreadRepository(
 ): ExportedMessageRepository {
   if (!sessionId) return ExportedMessageRepository.fromArray([]);
   return projectAcpSessionRepository(state.sessions[sessionId], extensions);
+}
+
+const projectV2Content = (content: AcpV2.ContentBlock): ProjectedPart => {
+  const block = content as { type: string; [key: string]: unknown };
+  switch (block.type) {
+    case "text":
+      return typeof block.text === "string"
+        ? { type: "text", text: block.text }
+        : dataPart("acp-v2-content", content);
+    case "image":
+      return {
+        type: "image",
+        image:
+          typeof block.uri === "string"
+            ? block.uri
+            : typeof block.data === "string" && typeof block.mimeType === "string"
+              ? toDataUrl(block.mimeType, block.data)
+              : "",
+      };
+    case "audio":
+      return typeof block.data === "string" && typeof block.mimeType === "string"
+        ? { type: "file", filename: "audio", data: block.data, mimeType: block.mimeType }
+        : dataPart("acp-v2-content", content);
+    case "resource_link":
+      return typeof block.uri === "string" && /^https?:\/\//i.test(block.uri)
+        ? {
+            type: "source",
+            sourceType: "url",
+            id: block.uri,
+            url: block.uri,
+            title:
+              typeof block.title === "string"
+                ? block.title
+                : typeof block.name === "string"
+                  ? block.name
+                  : block.uri,
+          }
+        : dataPart("acp-v2-resource-link", content);
+    case "resource": {
+      const resource = block.resource;
+      if (typeof resource !== "object" || resource === null)
+        return dataPart("acp-v2-resource", content);
+      const resourceBlock = resource as Record<string, unknown>;
+      if (typeof resourceBlock.text === "string") {
+        return {
+          type: "text",
+          text: resourceBlock.text,
+          providerMetadata: {
+            acp: {
+              resourceUri: typeof resourceBlock.uri === "string" ? resourceBlock.uri : null,
+              mimeType: typeof resourceBlock.mimeType === "string" ? resourceBlock.mimeType : null,
+            },
+          },
+        };
+      }
+      return typeof resourceBlock.blob === "string"
+        ? {
+            type: "file",
+            filename: typeof resourceBlock.uri === "string" ? resourceBlock.uri : "resource",
+            data: resourceBlock.blob,
+            mimeType:
+              typeof resourceBlock.mimeType === "string"
+                ? resourceBlock.mimeType
+                : "application/octet-stream",
+          }
+        : dataPart("acp-v2-resource", content);
+    }
+    default:
+      return dataPart("acp-v2-content", content);
+  }
+};
+
+const projectV2ToolContent = (
+  content: AcpV2.ToolCallContent,
+  session?: AcpV2SessionState,
+): ProjectedPart => {
+  switch (content.type) {
+    case "content": {
+      const block = content as AcpV2.Content;
+      return projectV2Content(block.content);
+    }
+    case "diff":
+      return dataPart("acp-v2-diff", content);
+    case "terminal":
+      return dataPart("acp-v2-terminal-reference", {
+        terminalId: content.terminalId,
+        terminal: content,
+      });
+    case "session": {
+      const reference = content as AcpV2.SessionReference;
+      return dataPart("acp-v2-session-reference", {
+        sessionId: reference.sessionId,
+        subagent: session?.subagents[reference.sessionId],
+        reference,
+      });
+    }
+    default:
+      return dataPart("acp-v2-tool-content", content);
+  }
+};
+
+/** Projects ACP v2 state while retaining v2 identifiers and notification metadata. */
+export function projectAcpV2SessionMessages(
+  session: AcpV2SessionState | undefined,
+): AcpProjectedMessage[] {
+  if (!session) return [];
+  const messages: AcpProjectedMessage[] = [];
+  const projectedMessageIds = new Set<string>();
+  const projectMessage = (record: AcpV2SessionState["messages"][number]) => {
+    const projectContentItem = (item: AcpV2.ContentBlock): ProjectedPart => {
+      const block = item as { type: string; [key: string]: unknown };
+      return record.role === "thought" && block.type === "text" && typeof block.text === "string"
+        ? { type: "reasoning", text: block.text }
+        : projectV2Content(item);
+    };
+    const content: ProjectedPart[] = [];
+    if (record.items.length) {
+      for (const item of record.items) {
+        if (item.type === "content") {
+          const block = record.content[item.index];
+          if (block) content.push(projectContentItem(block));
+        } else {
+          const tool = session.tools[item.id];
+          if (tool) content.push(projectV2ToolCall(tool, session));
+        }
+      }
+    } else {
+      content.push(...record.content.map(projectContentItem));
+      for (const toolCallId of record.toolCallIds) {
+        const tool = session.tools[toolCallId];
+        if (tool) content.push(projectV2ToolCall(tool, session));
+      }
+    }
+    projectedMessageIds.add(record.messageId);
+    const messageStatus =
+      record.status === "complete"
+        ? { type: "complete" as const, reason: "stop" as const }
+        : record.status === "cancelled"
+          ? { type: "incomplete" as const, reason: "cancelled" as const }
+          : record.status === "error"
+            ? { type: "incomplete" as const, reason: "error" as const }
+            : record.status === "other"
+              ? { type: "incomplete" as const, reason: "other" as const }
+              : record.status === "running"
+                ? { type: "running" as const }
+                : undefined;
+    messages.push({
+      id: record.messageId,
+      role: record.role === "user" ? "user" : "assistant",
+      createdAt: new Date(0),
+      content,
+      ...(messageStatus && (record.role === "assistant" || record.role === "thought")
+        ? { status: messageStatus }
+        : {}),
+      metadata: {
+        custom: {
+          acp: {
+            protocolVersion: 2,
+            sessionId: session.sessionId,
+            messageId: record.messageId,
+            role: record.role,
+            metadata: record.metadata,
+            notifications: record.rawNotifications,
+          },
+        },
+      },
+    });
+  };
+  const projectV2ToolCall = (
+    tool: AcpV2SessionState["tools"][string],
+    currentSession: AcpV2SessionState,
+  ): ProjectedPart => {
+    const toolCallId = tool.toolCallId;
+    const value = tool.value;
+    const args = normalizeObject(value.rawInput);
+    const status = value.status;
+    const output =
+      value.rawOutput ??
+      (status === "completed" || status === "failed" ? value.content : undefined);
+    const part = {
+      type: "tool-call" as const,
+      toolCallId,
+      toolName: `acp:${value.kind ?? "other"}`,
+      args: args as never,
+      argsText: JSON.stringify(args),
+      ...(output !== undefined
+        ? {
+            result: Array.isArray(value.content)
+              ? value.content.map((item) => projectV2ToolContent(item, currentSession))
+              : output,
+          }
+        : {}),
+      ...(status === "failed" ? { isError: true } : {}),
+      artifact: {
+        acp: {
+          protocolVersion: 2,
+          ...value,
+          content: value.content?.map((item) => projectV2ToolContent(item, currentSession)),
+          rawNotifications: tool.rawNotifications,
+        },
+      },
+    } satisfies ProjectedPart;
+    return part;
+  };
+
+  const projectSessionMessage = (messageId: string) => {
+    const message = session.sessionMessages[messageId];
+    if (!message) return;
+    const sessionId = message.senderSessionId ?? message.recipientSessionId;
+    messages.push({
+      id: `acp-v2-session-message:${messageId}`,
+      role: "assistant",
+      createdAt: new Date(0),
+      content: [
+        dataPart("acp-v2-session-message", message),
+        ...(sessionId
+          ? [
+              dataPart("acp-v2-session-message-link", {
+                messageId: message.messageId,
+                sessionId,
+                senderSessionId: message.senderSessionId,
+                recipientSessionId: message.recipientSessionId,
+                senderMessageId: message.senderMessageId,
+                recipientMessageId: message.recipientMessageId,
+              }),
+            ]
+          : []),
+      ],
+      metadata: {
+        custom: { acp: { protocolVersion: 2, sessionId: session.sessionId, messageId } },
+      },
+    });
+  };
+
+  for (const item of session.timeline) {
+    if (item.type === "message") {
+      const record = session.messages.find((message) => message.messageId === item.id);
+      if (record) projectMessage(record);
+    } else if (item.type === "session-message") {
+      projectSessionMessage(item.id);
+    } else {
+      const tool = session.tools[item.id];
+      if (!tool || session.messages.some((message) => message.toolCallIds.includes(item.id)))
+        continue;
+      const content = projectV2ToolCall(tool, session);
+      messages.push({
+        id: `acp-v2-tool:${item.id}`,
+        role: "assistant",
+        createdAt: new Date(0),
+        content: [content],
+        status:
+          tool.value.status === "pending" ||
+          tool.value.status === "in_progress" ||
+          tool.value.status === "paused"
+            ? { type: "running" }
+            : { type: "complete", reason: "stop" },
+        metadata: {
+          custom: {
+            acp: { protocolVersion: 2, sessionId: session.sessionId, toolCallId: item.id },
+          },
+        },
+      });
+    }
+  }
+  for (const record of session.messages) {
+    if (!projectedMessageIds.has(record.messageId)) projectMessage(record);
+  }
+  const extraParts: ProjectedPart[] = [
+    ...Object.values(session.plans).map((plan) => dataPart("acp-v2-plan", plan)),
+    ...Object.values(session.terminals).map((terminal) => dataPart("acp-v2-terminal", terminal)),
+    ...Object.entries(session.terminalOutputChunks).map(([terminalId, chunks]) =>
+      dataPart("acp-v2-terminal-output", { terminalId, chunks }),
+    ),
+    ...Object.values(session.subagents).map((subagent) => dataPart("acp-v2-subagent", subagent)),
+    ...session.notices.map((notice) => dataPart("acp-v2-notice", notice)),
+    ...Object.values(session.compactions).map((compaction) =>
+      dataPart("acp-v2-compaction", compaction),
+    ),
+    ...(session.configOptions.length
+      ? [dataPart("acp-v2-config-options", session.configOptions)]
+      : []),
+    ...(session.availableCommands.length
+      ? [dataPart("acp-v2-available-commands", session.availableCommands)]
+      : []),
+    ...(session.usage ? [dataPart("acp-v2-usage", session.usage)] : []),
+    ...(session.unhandledNotifications.length
+      ? [dataPart("acp-v2-unknown-updates", session.unhandledNotifications)]
+      : []),
+  ];
+  if (extraParts.length) {
+    messages.push({
+      id: `acp-v2-state:${session.sessionId}`,
+      role: "assistant",
+      createdAt: new Date(0),
+      content: extraParts,
+      metadata: { custom: { acp: { protocolVersion: 2, sessionId: session.sessionId } } },
+    });
+  }
+  return messages;
+}
+
+/** Projects a v2 session repository without adapting v2 protocol records to v1. */
+export function projectAcpV2SessionRepository(
+  session: AcpV2SessionState | undefined,
+): ExportedMessageRepository {
+  return ExportedMessageRepository.fromArray(projectAcpV2SessionMessages(session));
 }

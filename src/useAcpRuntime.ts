@@ -16,6 +16,7 @@ import {
   AcpThreadController,
   hasAgentCapability,
   projectAcpSessionRepository,
+  projectAcpV2SessionRepository,
   type AcpRuntimeExtras,
   type AcpRuntimeOptions,
 } from "./core";
@@ -78,11 +79,22 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
   }, [controller, options.threadId, state.connectionStatus, state.activeSessionId]);
 
   const session = state.activeSessionId ? state.sessions[state.activeSessionId] : undefined;
+  const v2Session = state.activeSessionId
+    ? state.v2?.sessionStates[state.activeSessionId]
+    : undefined;
+  const isV2Child = Boolean(
+    state.activeSessionId &&
+    Object.values(state.v2?.sessionStates ?? {}).some(
+      (parent) => parent.subagents[state.activeSessionId!],
+    ),
+  );
   const extras = useMemo<AcpRuntimeExtras>(
     () => ({
       state,
       session,
+      v2Session,
       reconnect: () => controller.reconnect(),
+      disconnect: () => controller.disconnect(),
       refreshSessions: () => controller.refreshSessions(),
       authenticate: (methodId) => controller.authenticate(methodId),
       logout: () => controller.logout(),
@@ -93,6 +105,7 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
       deleteSession: (sessionId) => controller.deleteSession(sessionId),
       resumeSession: (sessionId) => controller.resumeSession(sessionId),
       closeSession: (sessionId) => controller.closeSession(sessionId),
+      cancelSession: (sessionId) => controller.cancel(sessionId),
       setMode: async (modeId) => {
         if (!state.activeSessionId) {
           throw new AcpCapabilityError("active session");
@@ -109,8 +122,18 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
         if (!state.activeSessionId) return;
         await controller.replyToPermission(state.activeSessionId, toolCallId, optionId);
       },
+      replyToV2Permission: (requestId, optionId) =>
+        controller.replyToV2Permission(requestId, optionId),
+      replyToV2Elicitation: (requestId, response) =>
+        controller.replyToV2Elicitation(requestId, response),
+      promptV2: (sessionId, prompt, idempotencyKey) =>
+        controller.promptV2(sessionId, prompt, idempotencyKey),
+      cancelV2ToolCall: (sessionId, toolCallId) =>
+        controller.cancelV2ToolCall(sessionId, toolCallId),
+      cancelV2Terminal: (sessionId, terminalId) =>
+        controller.cancelV2Terminal(sessionId, terminalId),
     }),
-    [controller, session, state],
+    [controller, session, state, v2Session],
   );
 
   const projectionCache = useMemo(
@@ -118,8 +141,11 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
     [options.extensions, session?.sessionId],
   );
   const messageRepository = useMemo(
-    () => projectAcpSessionRepository(session, options.extensions, projectionCache),
-    [options.extensions, projectionCache, session],
+    () =>
+      state.protocolVersion === 2
+        ? projectAcpV2SessionRepository(v2Session)
+        : projectAcpSessionRepository(session, options.extensions, projectionCache),
+    [options.extensions, projectionCache, session, state.protocolVersion, v2Session],
   );
 
   const threadList = useMemo(
@@ -133,17 +159,21 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
           remoteId: sessionId,
           externalId: sessionId,
           status: "regular" as const,
-          title: item?.info?.title ?? sessionId,
-          custom: { acp: item?.info },
+          title: item?.info?.title ?? state.v2?.sessionStates[sessionId]?.info?.title ?? sessionId,
+          custom: { acp: item?.info ?? state.v2?.sessionStates[sessionId]?.info },
         };
       }),
       onSwitchToNewThread: async () => {
         await controller.createSession();
       },
       onSwitchToThread: (sessionId: string) => controller.selectSession(sessionId),
-      ...(hasAgentCapability(state.capabilities, "delete")
-        ? { onDelete: (sessionId: string) => controller.deleteSession(sessionId) }
-        : {}),
+      ...(state.protocolVersion === 2
+        ? state.v2?.initializeResponse.capabilities?.session?.delete
+          ? { onDelete: (sessionId: string) => controller.deleteSession(sessionId) }
+          : {}
+        : hasAgentCapability(state.capabilities, "delete")
+          ? { onDelete: (sessionId: string) => controller.deleteSession(sessionId) }
+          : {}),
     }),
     [controller, state],
   );
@@ -161,8 +191,14 @@ export function useAcpRuntime(options: AcpRuntimeOptions): AssistantRuntime {
       session?.runState === "error" ||
       session?.runState === "running" ||
       session?.runState === "cancelling" ||
-      session?.access.mode === "read-only",
-    isRunning: session?.runState === "running" || session?.runState === "cancelling",
+      (state.protocolVersion === 2 && v2Session?.foreground.state === "running") ||
+      isV2Child ||
+      session?.access.mode === "read-only" ||
+      (state.protocolVersion === 2 && v2Session?.foreground.state === "requires_action"),
+    isRunning:
+      session?.runState === "running" ||
+      session?.runState === "cancelling" ||
+      (state.protocolVersion === 2 && v2Session?.foreground.state === "running"),
     messageRepository,
     extras: acpExtras.provide(extras),
     adapters: {

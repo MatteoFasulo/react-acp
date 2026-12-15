@@ -19,4 +19,8 @@ export {
   AcpToolArtifact,
   AcpUnsupported,
   AcpUsage,
+  AcpV2ConfigOptions,
+  AcpV2CommandMenu,
+  AcpV2ElicitationList,
+  AcpV2SessionActivity,
 } from "./primitives";
