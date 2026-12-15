@@ -28,6 +28,28 @@ bun add jsr:@hafbit/react-acp@0.1.9 @assistant-ui/react react
 
 Registry packages are published by their package maintainer. This repository does not automatically publish releases, and the ACP v2 work in the source tree is not part of `0.1.9`.
 
+## Install this fork from GitHub
+
+To use the unreleased fork in an application, pin it directly to the ACP v2 implementation commit in your `package.json`:
+
+```json
+{
+  "dependencies": {
+    "@hafbit/react-acp": "github:MatteoFasulo/react-acp#9fd8d15",
+    "@assistant-ui/react": "^0.15.0",
+    "react": "^19.0.0"
+  }
+}
+```
+
+Then install with Bun:
+
+```bash
+bun install
+```
+
+The GitHub dependency is pinned to a commit, so it does not change when the branch advances. Keep `@assistant-ui/react` and `react` aligned with your application's versions.
+
 ## Use the current source checkout
 
 To try the code in this repository before a new registry release, clone and build it:
